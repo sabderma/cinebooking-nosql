@@ -14,6 +14,7 @@ clients = db["clients"]
 tarifs = db["tarifs"]
 reservations = db["reservations"]
 seances_reservables = db["seances_reservables"]   # le replica
+recompenses_utilisables = db["recompenses_utilisables"]   # le replica des recompenses
 
 NOM_SERVICE = "ClientsEtReservations"
 
@@ -54,6 +55,19 @@ def traiter_evenement(evenement):
         seances_reservables.update_many(
             {"film.id_film": evenement["id_agregat"]},
             {"$set": {"film.titre": evenement["nouvelle_valeur"]}})
+
+    elif nom == "RecompenseCreee":
+        # Creation du replica RecompenseUtilisable
+        replica = evenement["nouvelle_valeur"]
+        replica["type_donnee"] = "replica"
+        replica["service_source"] = evenement["service_emetteur"]
+        recompenses_utilisables.replace_one({"id_recompense": replica["id_recompense"]},
+                                            replica, upsert=True)
+
+    elif nom == "RecompenseDesactivee":
+        # Mise a jour du replica : seul le statut change
+        recompenses_utilisables.update_one({"id_recompense": evenement["id_agregat"]},
+                                           {"$set": {"statut": evenement["nouvelle_valeur"]}})
 
 
 @asynccontextmanager
@@ -359,6 +373,70 @@ def valider_presence(id_reservation: str):
         },
     )
     return {"id_reservation": id_reservation, "presence_validee": True}
+
+
+# La COMMANDE AppliquerRecompense
+class CommandeAppliquerRecompense(BaseModel):
+    id_client: str
+    id_recompense: str
+
+
+# Commande AppliquerRecompense : -5 euros sur une reservation
+@app.post("/reservations/{id_reservation}/appliquer-recompense")
+def appliquer_recompense(id_reservation: str, commande: CommandeAppliquerRecompense):
+    # 1. Verifications sur la reservation
+    reservation = trouver_reservation(id_reservation)
+    if reservation["id_client"] != commande.id_client:
+        raise HTTPException(status_code=403, detail="Cette reservation n'est pas a vous")
+    if reservation["statut"] != "confirmee" or reservation["presence_validee"]:
+        raise HTTPException(status_code=400, detail="Cette reservation ne peut plus changer")
+    if reservation["recompense_utilisee"] is not None:
+        raise HTTPException(status_code=400, detail="Une recompense est deja appliquee")
+    # Regle "cumul_avec_tarif_reduit": false -> seulement sur le tarif normal
+    if reservation["categorie_tarif"] != "normal":
+        raise HTTPException(status_code=400,
+                            detail="Recompense non cumulable avec un tarif reduit")
+
+    # 2. Verifications sur la recompense : on lit NOTRE replica
+    recompense = recompenses_utilisables.find_one({"id_recompense": commande.id_recompense})
+    if recompense is None:
+        raise HTTPException(status_code=404, detail="Recompense introuvable")
+    if recompense["id_client"] != commande.id_client:
+        raise HTTPException(status_code=403, detail="Cette recompense n'est pas a vous")
+    if recompense["statut"] != "disponible":
+        raise HTTPException(status_code=400, detail="Cette recompense n'est plus disponible")
+    if recompense["date_expiration"] < date.today().isoformat():
+        raise HTTPException(status_code=400, detail="Cette recompense a expire")
+
+    # 3. On modifie NOTRE agregat Reservation : le prix baisse
+    nouveau_prix = max(0, round(reservation["prix_total"] - recompense["reduction_euros"], 2))
+    reservations.update_one({"id_reservation": id_reservation},
+                            {"$set": {"prix_total": nouveau_prix,
+                                      "recompense_utilisee": commande.id_recompense}})
+
+    # 4. On met a jour NOTRE replica (pour ne pas la reutiliser)
+    recompenses_utilisables.update_one({"id_recompense": commande.id_recompense},
+                                       {"$set": {"statut": "utilisee"}})
+
+    # 5. On previent AvisEtFidelite (le proprietaire de la recompense)
+    publier(
+        evenement="RecompenseUtilisee",
+        service_emetteur=NOM_SERVICE,
+        service_recepteur="AvisEtFidelite",
+        agregat_modifie="Recompense",
+        id_agregat=commande.id_recompense,
+        operation="mise_a_jour",
+        donnee_modifiee="statut",
+        nouvelle_valeur="utilisee",
+        contexte={"id_client": commande.id_client, "id_reservation": id_reservation},
+    )
+    return trouver_reservation(id_reservation)
+
+
+# Requete : mes recompenses utilisables (lecture du replica)
+@app.get("/recompenses-utilisables")
+def consulter_recompenses_utilisables(id_client: str):
+    return list(recompenses_utilisables.find({"id_client": id_client}, {"_id": 0}))
 
 
 # Requete ConsulterMesReservations

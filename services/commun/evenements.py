@@ -10,7 +10,8 @@ r = redis.Redis(host="localhost", port=6379, decode_responses=True)
 
 
 def publier(evenement, service_emetteur, service_recepteur, agregat_modifie,
-            id_agregat, operation, donnee_modifiee, nouvelle_valeur, contexte=None):
+            id_agregat, operation, donnee_modifiee, nouvelle_valeur, contexte=None,
+            ancienne_valeur=None):
     """Depose un evenement dans la boite aux lettres du service recepteur."""
     message = {
         "evenement": evenement,
@@ -24,11 +25,15 @@ def publier(evenement, service_emetteur, service_recepteur, agregat_modifie,
         "donnee_modifiee": donnee_modifiee,
         "nouvelle_valeur": nouvelle_valeur,
     }
+    if ancienne_valeur is not None:
+        message["ancienne_valeur"] = ancienne_valeur
     if contexte is not None:
         message["contexte"] = contexte
     r.xadd("evenements:" + service_recepteur,
            {"data": json.dumps(message, ensure_ascii=False)})
     return message
+
+
 
 
 def ecouter(service_recepteur, traiter):
