@@ -95,7 +95,16 @@
         "id_seance": "SEA101",
         "places": ["B5", "B6"]
       }
+    },
+    {
+      "requete": "ConsulterSeancesReservables",
+      "route": "GET /seances-reservables",
+      "donnees": {}
+    },
+    {
+      "requete": "ConsulterRecompensesUtilisables",
+      "route": "GET /recompenses-utilisables",
+      "donnees": {"id_client": "CLI001"}
     }
   ]
 }
-

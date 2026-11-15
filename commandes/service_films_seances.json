@@ -97,7 +97,11 @@
         "date": "2026-10-20",
         "version": "VOSTFR"
       }
+    },
+    {
+      "requete": "ConsulterSalles",
+      "route": "GET /salles",
+      "donnees": {}
     }
   ]
 }
-

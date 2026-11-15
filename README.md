@@ -113,43 +113,159 @@ La requête `ConsulterFilmsLesMieuxNotes` sélectionne les films dont la note mo
 Le projet utilise deux bases NoSQL, chacune avec un rôle précis :
 
 - **MongoDB** stocke les agrégats. Chaque service possède sa propre base (`films_db`, `reservations_db`, `avis_db`, `statistiques_db`) et n'accède jamais à celle d'un autre service. Les réplicas et la projection `EvaluationFilm` sont aussi stockés dans MongoDB, dans la base du service qui les utilise.
-- **Redis** sert uniquement à la communication entre services : chaque événement est publié dans Redis sous forme clé-valeur, puis lu par le service récepteur.
+- **Redis** sert uniquement à la communication entre services :
+  - chaque service récepteur possède sa boîte aux lettres, un **Redis Stream** nommé `evenements:<Service>` (par exemple `evenements:ClientsEtReservations`) ;
+  - chaque service garde dans une **clé-valeur** `position:<Service>` l'identifiant du dernier événement lu (un « marque-page »), pour reprendre là où il s'était arrêté après un redémarrage.
 
 Exemple avec le retrait d'un film :
 
 1. `FilmsEtSeances` reçoit la commande `RetirerFilm` et met à jour le `Film` dans `films_db` ;
-2. `FilmsEtSeances` publie l'événement `FilmRetire` dans Redis ;
+2. `FilmsEtSeances` publie l'événement `FilmRetire` dans le stream `evenements:AvisEtFidelite` ;
 3. `AvisEtFidelite` lit l'événement et met à jour son réplica `FilmAvisable` dans `avis_db`.
+
+Pour voir les événements en attente d'un service :
+
+```bash
+docker compose exec redis redis-cli XRANGE evenements:AvisEtFidelite - +
+```
 
 ## 7. Structure du dépôt
 
 ```text
 .
 ├── README.md
-├── commandes/
-│   ├── service_films_seances.json
-│   ├── service_clients_reservations.json
-│   └── service_avis_fidelite.json
-├── agregats/
-│   ├── service_films_seances.json
-│   ├── service_clients_reservations.json
-│   └── service_avis_fidelite.json
-├── evenements/
-│   ├── seance_reservable.json
-│   ├── film_avisable.json
-│   ├── fidelite.json
-│   ├── recompense.json
-│   └── statistiques_films.json
-└── projections/
-    └── service_statistiques_films.json
+├── docker-compose.yml          # lance MongoDB et Redis
+├── requirements.txt            # bibliothèques Python
+├── commandes/                  # commandes et requêtes de chaque service (JSON)
+├── agregats/                   # agrégats et réplicas de chaque service (JSON)
+├── evenements/                 # événements entre services (JSON)
+├── projections/                # projection StatistiquesFilms (JSON)
+└── services/                   # le code de l'application (FastAPI)
+    ├── commun/evenements.py    # publier() et ecouter() : la boîte aux lettres Redis
+    ├── films_seances/main.py
+    ├── clients_reservations/main.py
+    ├── avis_fidelite/main.py
+    └── statistiques_films/main.py
 ```
 
-## 8. Technologies et principes
+## 8. Lancer le projet
+
+Prérequis : Python 3.10 ou plus, Docker Desktop.
+
+```bash
+# 1. Démarrer MongoDB et Redis
+docker compose up -d
+
+# 2. Créer l'environnement Python (la première fois seulement)
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Puis lancer chaque service dans **son propre terminal** (après `source .venv/bin/activate`), depuis la racine du projet :
+
+| Service | Commande | Documentation interactive |
+|---|---|---|
+| `FilmsEtSeances` | `uvicorn services.films_seances.main:app --reload --port 8001` | http://localhost:8001/docs |
+| `AvisEtFidelite` | `uvicorn services.avis_fidelite.main:app --reload --port 8002` | http://localhost:8002/docs |
+| `ClientsEtReservations` | `uvicorn services.clients_reservations.main:app --reload --port 8003` | http://localhost:8003/docs |
+| `StatistiquesFilms` | `uvicorn services.statistiques_films.main:app --reload --port 8004` | http://localhost:8004/docs |
+
+Chaque service est un programme indépendant, avec son port, sa base MongoDB et sa boîte aux lettres Redis.
+
+## 9. Commandes, requêtes et routes
+
+Convention : une **commande** modifie des données et utilise **POST** ; une **requête** lit des données sans rien modifier et utilise **GET**.
+
+### `FilmsEtSeances` (port 8001)
+
+| Type | Nom | Route | Événement publié |
+|---|---|---|---|
+| Commande | AjouterFilm | `POST /films` | `FilmPublie` |
+| Commande | ModifierFilm | `POST /films/{id_film}/modifier` | `FilmRenomme` (si le titre change) |
+| Commande | RetirerFilm | `POST /films/{id_film}/retirer` | `FilmRetire` |
+| Commande | CreerSalle | `POST /salles` | — |
+| Commande | CreerSeance | `POST /seances` | `SeancePubliee` |
+| Commande | ModifierSeance | `POST /seances/{id_seance}/modifier` | `SeanceModifiee` |
+| Commande | AnnulerSeance | `POST /seances/{id_seance}/annuler` | `SeanceAnnulee` |
+| Requête | ConsulterFilms | `GET /films` | |
+| Requête | ConsulterDetailsFilm | `GET /films/{id_film}` | |
+| Requête | ConsulterSeances | `GET /seances` | |
+| Requête | ConsulterSalles | `GET /salles` | |
+
+### `ClientsEtReservations` (port 8003)
+
+| Type | Nom | Route | Événement publié |
+|---|---|---|---|
+| Commande | CreerCompteClient | `POST /clients` | — |
+| Commande | ModifierProfilClient | `POST /clients/{id_client}/modifier` | — |
+| Commande | DefinirTarifs | `POST /tarifs` | — |
+| Commande | CreerReservation | `POST /reservations` | — |
+| Commande | AnnulerReservation | `POST /reservations/{id_reservation}/annuler` | — |
+| Commande | ValiderPresence | `POST /reservations/{id_reservation}/valider-presence` | `PresenceValidee` |
+| Commande | AppliquerRecompense | `POST /reservations/{id_reservation}/appliquer-recompense` | `RecompenseUtilisee` |
+| Requête | ConsulterMonProfil | `GET /clients/{id_client}` | |
+| Requête | ConsulterPlacesDisponibles | `GET /seances/{id_seance}/places-disponibles` | |
+| Requête | ConsulterMesReservations | `GET /reservations?id_client=...` | |
+| Requête | CalculerPrixReservation | `GET /reservations/calculer-prix?id_client=...&id_seance=...&places=...` | |
+| Requête | ConsulterSeancesReservables | `GET /seances-reservables` | |
+| Requête | ConsulterRecompensesUtilisables | `GET /recompenses-utilisables?id_client=...` | |
+
+Événements reçus : `SeancePubliee`, `SeanceModifiee`, `SeanceAnnulee`, `FilmRenomme`, `RecompenseCreee`, `RecompenseDesactivee`.
+
+### `AvisEtFidelite` (port 8002)
+
+| Type | Nom | Route | Événement publié |
+|---|---|---|---|
+| Commande | AjouterAvis | `POST /avis` | `AvisPublie` |
+| Commande | ModifierAvis | `POST /avis/{id_avis}/modifier` | `AvisModifie` (si la note change) |
+| Commande | SupprimerAvis | `POST /avis/{id_avis}/supprimer` | `AvisSupprime` |
+| Commande | EchangerPoints | `POST /recompenses` | `RecompenseCreee` |
+| Commande | DesactiverRecompense | `POST /recompenses/{id_recompense}/desactiver` | `RecompenseDesactivee` |
+| Requête | ConsulterAvisFilm | `GET /films/{id_film}/avis` | |
+| Requête | ConsulterNoteMoyenne | `GET /films/{id_film}/note-moyenne` | |
+| Requête | ConsulterMesPoints | `GET /fidelite/{id_client}` | |
+| Requête | ConsulterMesRecompenses | `GET /recompenses?id_client=...` | |
+| Requête | ConsulterFilmsAvisables | `GET /films-avisables` | |
+
+Événements reçus : `FilmPublie`, `FilmRenomme`, `FilmRetire`, `PresenceValidee`, `RecompenseUtilisee`.
+
+Les points de fidélité ne sont jamais envoyés par une commande : ils sont calculés par le service lui-même (+20 à la réception de `PresenceValidee`, +30 tous les 5 films, +5 à la publication d'un avis).
+
+### `StatistiquesFilms` (port 8004)
+
+Ce service de lecture n'a aucune commande.
+
+| Type | Nom | Route |
+|---|---|---|
+| Requête | ConsulterFilmsLesMieuxNotes | `GET /films/mieux-notes?note_minimale=4&limite=10` |
+| Requête | ConsulterEvaluationFilm | `GET /films/{id_film}/evaluation` |
+| Requête | ConsulterEvaluations | `GET /evaluations` |
+
+Événements reçus : `AvisPublie`, `AvisModifie`, `AvisSupprime`.
+
+## 10. Règles métier et sécurités
+
+- **Autonomie** : un service ne lit jamais la base d'un autre service ; il utilise ses réplicas (par exemple, une réservation est vérifiée avec `SeanceReservable`, sans appeler `FilmsEtSeances`).
+- **Tarifs** : les montants sont des données (commande `DefinirTarifs`), pas du code. Le service vérifie le droit au tarif : `moins_26_ans` (âge < 26), `moins_14_ans` (âge < 14), `etudiant` (statut étudiant).
+- **Récompenses** : 100 points donnent une réduction de 5 €, valable 90 jours, uniquement sur le tarif normal (`cumul_avec_tarif_reduit: false`) et une seule fois.
+- **Avis** : note entre 1 et 5, un avis par client et par film, bonus de 5 points une seule fois par film.
+- **Événements jamais perdus** : un message attend dans Redis tant que le service récepteur ne l'a pas lu ; le marque-page `position:<Service>` évite de relire les anciens messages.
+- **Événements jamais comptés deux fois** : les points vérifient l'historique (une réservation ne rapporte des points qu'une fois) et `StatistiquesFilms` mémorise les `id_evenement` déjà traités.
+
+## 11. Limites connues
+
+- Le titre stocké dans `EvaluationFilm` n'est mis à jour qu'au prochain `AvisPublie` (l'événement `FilmRenomme` n'est pas envoyé à `StatistiquesFilms`).
+- Si une réservation avec récompense est annulée, la récompense n'est pas rendue au client.
+- Il n'y a pas d'authentification : l'identifiant du client est envoyé dans les commandes.
+
+## 12. Technologies et principes
 
 - JSON pour représenter les commandes, agrégats, réplicas, événements et projections ;
 - Python et FastAPI pour implémenter chaque service ;
 - MongoDB pour stocker les agrégats, les réplicas et la projection (une base par service) ;
-- Redis pour publier et lire les événements entre services ;
+- Redis (Streams et clés-valeurs) pour publier et lire les événements entre services ;
+- Docker Compose pour lancer MongoDB et Redis ;
 - architecture événementielle pour la communication asynchrone entre services ;
 - réplication contrôlée des seules données nécessaires à chaque service ;
 - projection en modèle de lecture pour répondre efficacement à une requête spécialisée ;

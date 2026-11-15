@@ -41,5 +41,17 @@
       "ordre": "decroissant"
     },
     "limite": 10
-  }
+  },
+  "autres_requetes": [
+    {
+      "requete": "ConsulterEvaluationFilm",
+      "route": "GET /films/{id_film}/evaluation",
+      "donnees": {"id_film": "FILM001"}
+    },
+    {
+      "requete": "ConsulterEvaluations",
+      "route": "GET /evaluations",
+      "donnees": {}
+    }
+  ]
 }

@@ -78,7 +78,11 @@
       "donnees": {
         "id_client": "CLI001"
       }
+    },
+    {
+      "requete": "ConsulterFilmsAvisables",
+      "route": "GET /films-avisables",
+      "donnees": {}
     }
   ]
 }
-

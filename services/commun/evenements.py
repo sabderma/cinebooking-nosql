@@ -34,28 +34,30 @@ def publier(evenement, service_emetteur, service_recepteur, agregat_modifie,
     return message
 
 
-
-
 def ecouter(service_recepteur, traiter):
     """Lit en boucle la boite aux lettres d'un service et traite chaque evenement."""
     flux = "evenements:" + service_recepteur
     # Cle-valeur dans Redis : le dernier message deja lu par ce service
     cle_position = "position:" + service_recepteur
-    dernier_id = r.get(cle_position) or "0"
+    dernier_id = None
 
     while True:
         try:
-            reponse = r.xread({flux: dernier_id}, block=5000)
-        except redis.exceptions.ConnectionError:
-            print("Redis injoignable, nouvel essai dans 2 secondes...")
-            time.sleep(2)
-            continue
+            # On lit le marque-page ICI (et pas avant la boucle) :
+            # si Redis n'est pas encore pret au demarrage, on reessaie
+            if dernier_id is None:
+                dernier_id = r.get(cle_position) or "0"
 
-        for _nom_flux, messages in reponse:
-            for id_message, champs in messages:
-                try:
-                    traiter(json.loads(champs["data"]))
-                except Exception as erreur:
-                    print("Erreur pendant le traitement de", id_message, ":", erreur)
-                dernier_id = id_message
-                r.set(cle_position, dernier_id)
+            reponse = r.xread({flux: dernier_id}, block=5000)
+            for _nom_flux, messages in reponse:
+                for id_message, champs in messages:
+                    try:
+                        traiter(json.loads(champs["data"]))
+                    except Exception as erreur:
+                        print("Erreur pendant le traitement de", id_message, ":", erreur)
+                    dernier_id = id_message
+                    r.set(cle_position, dernier_id)
+
+        except redis.exceptions.RedisError as erreur:
+            print("Redis injoignable (", erreur, "), nouvel essai dans 2 secondes...")
+            time.sleep(2)
