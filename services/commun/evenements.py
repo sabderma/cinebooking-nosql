@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import redis
 
 # Connexion a Redis (la boite aux lettres)
-r = redis.Redis(host="localhost", port=6379, decode_responses=True)
+# socket_timeout (10 s) doit etre plus long que l'attente de xread (block = 5 s)
+r = redis.Redis(host="localhost", port=6379, decode_responses=True, socket_timeout=10)
 
 
 def publier(evenement, service_emetteur, service_recepteur, agregat_modifie,
@@ -58,6 +59,9 @@ def ecouter(service_recepteur, traiter):
                     dernier_id = id_message
                     r.set(cle_position, dernier_id)
 
+        except redis.exceptions.TimeoutError:
+            # Pas de nouveau message pendant l'attente : ce n'est pas une erreur
+            continue
         except redis.exceptions.RedisError as erreur:
             print("Redis injoignable (", erreur, "), nouvel essai dans 2 secondes...")
             time.sleep(2)
