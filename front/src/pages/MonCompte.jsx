@@ -37,6 +37,12 @@ function Profil({ client }) {
 
   return (
     <form className="carte space-y-4 p-5" onSubmit={enregistrer}>
+      {/* Identifiant client : a donner a la caisse pour valider la presence */}
+      <div className="rounded-md border border-salle-bord p-3">
+        <span className="etiquette">Mon identifiant client</span>
+        <p className="font-mono text-lg font-semibold">{client.id_client}</p>
+        <p className="text-xs text-brume">À donner à la caisse pour valider votre présence et gagner vos points.</p>
+      </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="etiquette" htmlFor="prenom">Prénom</label>

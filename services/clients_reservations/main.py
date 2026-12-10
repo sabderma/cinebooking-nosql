@@ -13,18 +13,21 @@ from fastapi import FastAPI, HTTPException, Query , Header
 from pydantic import BaseModel
 from pymongo import MongoClient
 
-from services.commun.evenements import ecouter, publier, r
+from services.commun.evenements import (URL_MONGO, ajouter_a_outbox, ecouter, r,
+                                        relayer_outbox, transaction)
 
 from fastapi.middleware.cors import CORSMiddleware
 
 # Le classeur MongoDB de CE service, avec 4 tiroirs
-db = MongoClient("mongodb://localhost:27017")["reservations_db"]
+mongo = MongoClient(URL_MONGO)
+db = mongo["reservations_db"]
 clients = db["clients"]
 tarifs = db["tarifs"]
 reservations = db["reservations"]
 seances_reservables = db["seances_reservables"]   # le replica
 recompenses_utilisables = db["recompenses_utilisables"]   # le replica des recompenses
 comptes = db["comptes"]   # les comptes (mot de passe chiffre)
+outbox = db["outbox"]     # Pattern Outbox : les evenements a envoyer
 
 NOM_SERVICE = "ClientsEtReservations"
 
@@ -84,6 +87,8 @@ def traiter_evenement(evenement):
 async def lifespan(app):
     threading.Thread(target=ecouter, args=(NOM_SERVICE, traiter_evenement),
                      daemon=True).start()
+    # Et le relais qui envoie les evenements de l'outbox vers Redis
+    threading.Thread(target=relayer_outbox, args=(outbox,), daemon=True).start()
     creer_comptes_demo()
     yield
 
@@ -360,24 +365,27 @@ def valider_presence(id_reservation: str):
     seance = seances_reservables.find_one({"id_seance": reservation["id_seance"]})
 
     # 1. On modifie NOTRE agregat Reservation
-    reservations.update_one({"id_reservation": id_reservation},
-                            {"$set": {"presence_validee": True}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        reservations.update_one({"id_reservation": id_reservation},
+                                {"$set": {"presence_validee": True}}, session=session)
 
-    # 2. On annonce le fait a AvisEtFidelite (sans parler de points !)
-    publier(
-        evenement="PresenceValidee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="AvisEtFidelite",
-        agregat_modifie="Reservation",
-        id_agregat=id_reservation,
-        operation="mise_a_jour",
-        donnee_modifiee="presence_validee",
-        nouvelle_valeur=True,
-        contexte={
-            "id_client": reservation["id_client"],
-            "id_film": seance["film"]["id_film"],
-        },
-    )
+        # 2. On annonce le fait a AvisEtFidelite (sans parler de points !)
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="PresenceValidee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="AvisEtFidelite",
+            agregat_modifie="Reservation",
+            id_agregat=id_reservation,
+            operation="mise_a_jour",
+            donnee_modifiee="presence_validee",
+            nouvelle_valeur=True,
+            contexte={
+                "id_client": reservation["id_client"],
+                "id_film": seance["film"]["id_film"],
+            },
+        )
     return {"id_reservation": id_reservation, "presence_validee": True}
 
 
@@ -416,26 +424,29 @@ def appliquer_recompense(id_reservation: str, commande: CommandeAppliquerRecompe
 
     # 3. On modifie NOTRE agregat Reservation : le prix baisse
     nouveau_prix = max(0, round(reservation["prix_total"] - recompense["reduction_euros"], 2))
-    reservations.update_one({"id_reservation": id_reservation},
-                            {"$set": {"prix_total": nouveau_prix,
-                                      "recompense_utilisee": commande.id_recompense}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        reservations.update_one({"id_reservation": id_reservation},
+                                {"$set": {"prix_total": nouveau_prix,
+                                          "recompense_utilisee": commande.id_recompense}}, session=session)
 
-    # 4. On met a jour NOTRE replica (pour ne pas la reutiliser)
-    recompenses_utilisables.update_one({"id_recompense": commande.id_recompense},
-                                       {"$set": {"statut": "utilisee"}})
+        # 4. On met a jour NOTRE replica (pour ne pas la reutiliser)
+        recompenses_utilisables.update_one({"id_recompense": commande.id_recompense},
+                                           {"$set": {"statut": "utilisee"}}, session=session)
 
-    # 5. On previent AvisEtFidelite (le proprietaire de la recompense)
-    publier(
-        evenement="RecompenseUtilisee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="AvisEtFidelite",
-        agregat_modifie="Recompense",
-        id_agregat=commande.id_recompense,
-        operation="mise_a_jour",
-        donnee_modifiee="statut",
-        nouvelle_valeur="utilisee",
-        contexte={"id_client": commande.id_client, "id_reservation": id_reservation},
-    )
+        # 5. On previent AvisEtFidelite (le proprietaire de la recompense)
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="RecompenseUtilisee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="AvisEtFidelite",
+            agregat_modifie="Recompense",
+            id_agregat=commande.id_recompense,
+            operation="mise_a_jour",
+            donnee_modifiee="statut",
+            nouvelle_valeur="utilisee",
+            contexte={"id_client": commande.id_client, "id_reservation": id_reservation},
+        )
     return trouver_reservation(id_reservation)
 
 

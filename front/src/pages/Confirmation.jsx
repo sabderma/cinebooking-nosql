@@ -37,7 +37,7 @@ export default function Confirmation() {
               <div className="flex gap-4 bg-gradient-to-r from-velours-fonce to-velours p-5">
                 <img src={film.affiche_url} alt="" className="w-20 rounded-md" />
                 <div>
-                  <p className="text-xs uppercase tracking-widest text-ecran/70">{reservation.id_reservation}</p>
+                  <p className="text-xs uppercase tracking-widest text-ecran/70">{reservation.id_reservation} · Client {reservation.id_client}</p>
                   <h2 className="text-3xl leading-tight">{film.titre}</h2>
                   <p className="text-sm capitalize">{formatDate(seance.date)} · {formatHeure(seance.heure_debut)}</p>
                 </div>

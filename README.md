@@ -90,6 +90,32 @@ Les couples `SeancePubliee` / `SeanceModifiee`, `FilmPublie` / `FilmRenomme` et 
 
 L'événement `PresenceValidee` ne transporte que le fait métier (le client a vu le film). Le service émetteur ne connaît pas le solde de points : c'est `AvisEtFidelite` qui applique ses propres règles de fidélité.
 
+## 4 bis. Pattern Outbox (écriture atomique agrégat + événement)
+
+**Problème.** Sans outbox, un service écrit d'abord son agrégat dans MongoDB, puis publie l'événement dans Redis. Ce sont deux écritures séparées : si le service plante entre les deux, ou si Redis est injoignable, l'agrégat est modifié mais l'événement est perdu. Les réplicas des autres services deviennent alors faux.
+
+**Solution.** Chaque service émetteur possède une collection `outbox` dans **sa propre base**. Dans une **seule transaction MongoDB**, il écrit :
+
+1. la modification de son agrégat (par exemple `Film` dans `films_db`) ;
+2. l'événement dans `outbox`, avec `envoye: false`.
+
+Les deux écritures réussissent ou échouent **ensemble** (atomicité). Ensuite, un **relais** (thread lancé au démarrage du service) lit régulièrement `outbox`, envoie dans Redis les événements non envoyés, dans l'ordre, puis les marque `envoye: true`. Si Redis est en panne, les événements attendent dans `outbox` et partent dès son retour : **aucun événement n'est perdu**.
+
+```python
+with transaction(mongo) as session:
+    films.update_one({"id_film": id_film}, {"$set": {"statut": "retire"}}, session=session)
+    ajouter_a_outbox(outbox, session, evenement="FilmRetire", ...)
+```
+
+**Doublons.** Si le relais plante juste après l'envoi et avant de marquer l'événement `envoye: true`, il le renverra au redémarrage (livraison « au moins une fois »). `ecouter()` mémorise donc dans Redis les `id_evenement` déjà traités (`traites:<Service>`) et ignore les doublons.
+
+**Mise en œuvre.**
+- `services/commun/evenements.py` : `transaction()`, `ajouter_a_outbox()`, `relayer_outbox()` et la détection des doublons dans `ecouter()` ;
+- services émetteurs : `FilmsEtSeances`, `AvisEtFidelite`, `ClientsEtReservations` (collection `outbox` dans `films_db`, `avis_db`, `reservations_db`) ;
+- MongoDB tourne en **replica set** (`rs0`), obligatoire pour les transactions : c'est configuré dans `docker-compose.yml`, qui l'initialise automatiquement.
+
+**Démonstration.** `docker compose stop redis`, puis retirer un film : dans Compass, l'événement apparaît dans `films_db.outbox` avec `envoye: false`. `docker compose start redis` : quelques secondes plus tard il passe à `envoye: true` et arrive dans `evenements:AvisEtFidelite`.
+
 ## 5. Projection `StatistiquesFilms`
 
 Le service spécialisé `StatistiquesFilms` construit l'agrégat de lecture `EvaluationFilm` à partir des événements `AvisPublie`, `AvisModifie` et `AvisSupprime` émis par `AvisEtFidelite`.
@@ -256,8 +282,8 @@ Ce service de lecture n'a aucune commande.
 - **Tarifs** : les montants sont des données (commande `DefinirTarifs`), pas du code. Le service vérifie le droit au tarif : `moins_26_ans` (âge < 26), `moins_14_ans` (âge < 14), `etudiant` (statut étudiant).
 - **Récompenses** : 100 points donnent une réduction de 5 €, valable 90 jours, uniquement sur le tarif normal (`cumul_avec_tarif_reduit: false`) et une seule fois.
 - **Avis** : note entre 1 et 5, un avis par client et par film, bonus de 5 points une seule fois par film.
-- **Événements jamais perdus** : un message attend dans Redis tant que le service récepteur ne l'a pas lu ; le marque-page `position:<Service>` évite de relire les anciens messages.
-- **Événements jamais comptés deux fois** : les points vérifient l'historique (une réservation ne rapporte des points qu'une fois) et `StatistiquesFilms` mémorise les `id_evenement` déjà traités.
+- **Événements jamais perdus** : grâce au pattern Outbox, l'événement est enregistré dans la même transaction que l'agrégat, puis envoyé par le relais ; dans Redis, un message attend tant que le service récepteur ne l'a pas lu, et le marque-page `position:<Service>` évite de relire les anciens messages.
+- **Événements jamais comptés deux fois** : `ecouter()` ignore les `id_evenement` déjà traités (ensemble Redis `traites:<Service>`), les points vérifient l'historique (une réservation ne rapporte des points qu'une fois) et `StatistiquesFilms` mémorise aussi les `id_evenement` déjà traités.
 
 ## 11. Limites connues
 

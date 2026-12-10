@@ -7,16 +7,19 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from pymongo import MongoClient
 
-from services.commun.evenements import ecouter, publier
+from services.commun.evenements import (URL_MONGO, ajouter_a_outbox, ecouter,
+                                        relayer_outbox, transaction)
 
 from fastapi.middleware.cors import CORSMiddleware
 
 # Le classeur MongoDB de CE service uniquement
-db = MongoClient("mongodb://localhost:27017")["avis_db"]
+mongo = MongoClient(URL_MONGO)
+db = mongo["avis_db"]
 films_avisables = db["films_avisables"]     # le replica
 comptes_fidelite = db["comptes_fidelite"]
 avis = db["avis"]
 recompenses = db["recompenses"]
+outbox = db["outbox"]          # Pattern Outbox : les evenements a envoyer
 
 NOM_SERVICE = "AvisEtFidelite"
 
@@ -67,9 +70,9 @@ def traiter_evenement(evenement):
 # FIDELITE (fonctions d'aide)
 # =====================================================================
 
-def lire_compte(id_client):
+def lire_compte(id_client, session=None):
     """Lit le compte fidelite du client, ou en prepare un vide."""
-    compte = comptes_fidelite.find_one({"id_client": id_client}, {"_id": 0})
+    compte = comptes_fidelite.find_one({"id_client": id_client}, {"_id": 0}, session=session)
     if compte is None:
         compte = {
             "id_client": id_client,
@@ -81,8 +84,9 @@ def lire_compte(id_client):
     return compte
 
 
-def ranger_compte(compte):
-    comptes_fidelite.replace_one({"id_client": compte["id_client"]}, compte, upsert=True)
+def ranger_compte(compte, session=None):
+    comptes_fidelite.replace_one({"id_client": compte["id_client"]}, compte, upsert=True,
+                                 session=session)
 
 
 def ajouter_points_film(evenement):
@@ -112,8 +116,8 @@ def ajouter_points_film(evenement):
     ranger_compte(compte)
 
 
-def ajouter_points_avis(id_client, id_avis, id_film):
-    compte = lire_compte(id_client)
+def ajouter_points_avis(id_client, id_avis, id_film, session=None):
+    compte = lire_compte(id_client, session)
 
     # Securite : un seul bonus d'avis par film (sinon on pourrait
     # supprimer puis republier pour gagner des points a l'infini)
@@ -129,7 +133,7 @@ def ajouter_points_avis(id_client, id_avis, id_film):
         "id_avis": id_avis,
         "id_film": id_film,
     })
-    ranger_compte(compte)
+    ranger_compte(compte, session)
 
 
 @asynccontextmanager
@@ -137,6 +141,8 @@ async def lifespan(app):
     # Au demarrage : on lance l'ecoute de la boite aux lettres en arriere-plan
     threading.Thread(target=ecouter, args=(NOM_SERVICE, traiter_evenement),
                      daemon=True).start()
+    # Et le relais qui envoie les evenements de l'outbox vers Redis
+    threading.Thread(target=relayer_outbox, args=(outbox,), daemon=True).start()
     yield
 
 
@@ -211,28 +217,31 @@ def ajouter_avis(commande: CommandeAjouterAvis):
     nouvel_avis = commande.model_dump()
     nouvel_avis["date_publication"] = date.today().isoformat()
     nouvel_avis["statut"] = "publie"
-    avis.insert_one(nouvel_avis)
-    nouvel_avis.pop("_id")
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        avis.insert_one(nouvel_avis, session=session)
+        nouvel_avis.pop("_id")
 
-    # 2. Fidelite : +5 points (regle interne a CE service, pas d'evenement)
-    ajouter_points_avis(commande.id_client, commande.id_avis, commande.id_film)
+        # 2. Fidelite : +5 points (regle interne a CE service, pas d'evenement)
+        ajouter_points_avis(commande.id_client, commande.id_avis, commande.id_film, session=session)
 
-    # 3. On previent StatistiquesFilms
-    publier(
-        evenement="AvisPublie",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="StatistiquesFilms",
-        agregat_modifie="EvaluationFilm",
-        id_agregat=commande.id_film,
-        operation="mise_a_jour",
-        donnee_modifiee=["somme_notes", "nombre_avis", "note_moyenne"],
-        nouvelle_valeur={
-            "id_avis": commande.id_avis,
-            "id_film": commande.id_film,
-            "titre": film["titre"],
-            "note": commande.note,
-        },
-    )
+        # 3. On previent StatistiquesFilms
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="AvisPublie",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="StatistiquesFilms",
+            agregat_modifie="EvaluationFilm",
+            id_agregat=commande.id_film,
+            operation="mise_a_jour",
+            donnee_modifiee=["somme_notes", "nombre_avis", "note_moyenne"],
+            nouvelle_valeur={
+                "id_avis": commande.id_avis,
+                "id_film": commande.id_film,
+                "titre": film["titre"],
+                "note": commande.note,
+            },
+        )
     return nouvel_avis
 
 
@@ -249,22 +258,25 @@ def modifier_avis(id_avis: str, commande: CommandeModifierAvis):
         verifier_note(modifications["note"])
 
     # 1. On modifie NOTRE agregat Avis
-    avis.update_one({"id_avis": id_avis}, {"$set": modifications})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        avis.update_one({"id_avis": id_avis}, {"$set": modifications}, session=session)
 
-    # 2. Si la NOTE change, la moyenne doit etre recalculee
-    nouvelle_note = modifications.get("note")
-    if nouvelle_note is not None and nouvelle_note != ancien_avis["note"]:
-        publier(
-            evenement="AvisModifie",
-            service_emetteur=NOM_SERVICE,
-            service_recepteur="StatistiquesFilms",
-            agregat_modifie="EvaluationFilm",
-            id_agregat=ancien_avis["id_film"],
-            operation="mise_a_jour",
-            donnee_modifiee=["somme_notes", "note_moyenne"],
-            ancienne_valeur={"note": ancien_avis["note"]},
-            nouvelle_valeur={"id_avis": id_avis, "note": nouvelle_note},
-        )
+        # 2. Si la NOTE change, la moyenne doit etre recalculee
+        nouvelle_note = modifications.get("note")
+        if nouvelle_note is not None and nouvelle_note != ancien_avis["note"]:
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="AvisModifie",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="StatistiquesFilms",
+                agregat_modifie="EvaluationFilm",
+                id_agregat=ancien_avis["id_film"],
+                operation="mise_a_jour",
+                donnee_modifiee=["somme_notes", "note_moyenne"],
+                ancienne_valeur={"note": ancien_avis["note"]},
+                nouvelle_valeur={"id_avis": id_avis, "note": nouvelle_note},
+            )
     return avis.find_one({"id_avis": id_avis}, {"_id": 0})
 
 
@@ -274,20 +286,23 @@ def supprimer_avis(id_avis: str, commande: CommandeSupprimerAvis):
     ancien_avis = trouver_avis_du_client(id_avis, commande.id_client)
 
     # 1. On ne l'efface pas vraiment : son statut passe a "supprime"
-    avis.update_one({"id_avis": id_avis}, {"$set": {"statut": "supprime"}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        avis.update_one({"id_avis": id_avis}, {"$set": {"statut": "supprime"}}, session=session)
 
-    # 2. On previent StatistiquesFilms
-    publier(
-        evenement="AvisSupprime",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="StatistiquesFilms",
-        agregat_modifie="EvaluationFilm",
-        id_agregat=ancien_avis["id_film"],
-        operation="mise_a_jour",
-        donnee_modifiee=["somme_notes", "nombre_avis", "note_moyenne"],
-        ancienne_valeur={"id_avis": id_avis, "note": ancien_avis["note"]},
-        nouvelle_valeur=None,
-    )
+        # 2. On previent StatistiquesFilms
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="AvisSupprime",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="StatistiquesFilms",
+            agregat_modifie="EvaluationFilm",
+            id_agregat=ancien_avis["id_film"],
+            operation="mise_a_jour",
+            donnee_modifiee=["somme_notes", "nombre_avis", "note_moyenne"],
+            ancienne_valeur={"id_avis": id_avis, "note": ancien_avis["note"]},
+            nouvelle_valeur=None,
+        )
     return {"id_avis": id_avis, "statut": "supprime"}
 
 
@@ -328,35 +343,38 @@ def echanger_points(commande: CommandeEchangerPoints):
         "date_expiration": (aujourd_hui + timedelta(days=VALIDITE_RECOMPENSE_JOURS)).isoformat(),
         "statut": "disponible",
     }
-    recompenses.insert_one(recompense)
-    recompense.pop("_id")
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        recompenses.insert_one(recompense, session=session)
+        recompense.pop("_id")
 
-    # 2. On retire les points du compte
-    compte["solde_points"] -= SEUIL_RECOMPENSE
-    compte["historique_points"].append({
-        "type": "recompense_echangee",
-        "points": -SEUIL_RECOMPENSE,
-        "id_recompense": recompense["id_recompense"],
-    })
-    ranger_compte(compte)
-
-    # 3. On previent ClientsEtReservations : creation du replica RecompenseUtilisable
-    publier(
-        evenement="RecompenseCreee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="ClientsEtReservations",
-        agregat_modifie="RecompenseUtilisable",
-        id_agregat=recompense["id_recompense"],
-        operation="creation",
-        donnee_modifiee="RecompenseUtilisable",
-        nouvelle_valeur={
+        # 2. On retire les points du compte
+        compte["solde_points"] -= SEUIL_RECOMPENSE
+        compte["historique_points"].append({
+            "type": "recompense_echangee",
+            "points": -SEUIL_RECOMPENSE,
             "id_recompense": recompense["id_recompense"],
-            "id_client": recompense["id_client"],
-            "reduction_euros": recompense["reduction_euros"],
-            "date_expiration": recompense["date_expiration"],
-            "statut": "disponible",
-        },
-    )
+        })
+        ranger_compte(compte, session=session)
+
+        # 3. On previent ClientsEtReservations : creation du replica RecompenseUtilisable
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="RecompenseCreee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="ClientsEtReservations",
+            agregat_modifie="RecompenseUtilisable",
+            id_agregat=recompense["id_recompense"],
+            operation="creation",
+            donnee_modifiee="RecompenseUtilisable",
+            nouvelle_valeur={
+                "id_recompense": recompense["id_recompense"],
+                "id_client": recompense["id_client"],
+                "reduction_euros": recompense["reduction_euros"],
+                "date_expiration": recompense["date_expiration"],
+                "statut": "disponible",
+            },
+        )
     return recompense
 
 
@@ -370,20 +388,23 @@ def desactiver_recompense(id_recompense: str, commande: CommandeDesactiverRecomp
         raise HTTPException(status_code=400, detail="Cette recompense n'est plus disponible")
 
     # 1. On modifie NOTRE agregat
-    recompenses.update_one({"id_recompense": id_recompense},
-                           {"$set": {"statut": "desactivee", "motif": commande.motif}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        recompenses.update_one({"id_recompense": id_recompense},
+                               {"$set": {"statut": "desactivee", "motif": commande.motif}}, session=session)
 
-    # 2. On previent ClientsEtReservations : mise a jour du replica
-    publier(
-        evenement="RecompenseDesactivee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="ClientsEtReservations",
-        agregat_modifie="RecompenseUtilisable",
-        id_agregat=id_recompense,
-        operation="mise_a_jour",
-        donnee_modifiee="statut",
-        nouvelle_valeur="desactivee",
-    )
+        # 2. On previent ClientsEtReservations : mise a jour du replica
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="RecompenseDesactivee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="ClientsEtReservations",
+            agregat_modifie="RecompenseUtilisable",
+            id_agregat=id_recompense,
+            operation="mise_a_jour",
+            donnee_modifiee="statut",
+            nouvelle_valeur="desactivee",
+        )
     return {"id_recompense": id_recompense, "statut": "desactivee"}
 
 

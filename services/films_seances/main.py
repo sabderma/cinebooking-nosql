@@ -1,13 +1,35 @@
+import threading
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from pymongo import MongoClient
 
-from services.commun.evenements import publier
+from services.commun.evenements import URL_MONGO, ajouter_a_outbox, relayer_outbox, transaction
 
 from fastapi.middleware.cors import CORSMiddleware
 
+
+# Le classeur MongoDB de CE service, avec 3 tiroirs (collections)
+mongo = MongoClient(URL_MONGO)
+db = mongo["films_db"]
+films = db["films"]
+salles = db["salles"]
+seances = db["seances"]
+outbox = db["outbox"]          # Pattern Outbox : les evenements a envoyer
+
+NOM_SERVICE = "FilmsEtSeances"
+
+
+@asynccontextmanager
+async def lifespan(app):
+    # Au demarrage : le relais envoie les evenements de l'outbox vers Redis
+    threading.Thread(target=relayer_outbox, args=(outbox,), daemon=True).start()
+    yield
+
+
 # Le guichet du service
-app = FastAPI(title="Service FilmsEtSeances")
+app = FastAPI(title="Service FilmsEtSeances", lifespan=lifespan)
 
 # CORS : autorise le front (port 5173) a appeler ce service
 app.add_middleware(
@@ -16,15 +38,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Le classeur MongoDB de CE service, avec 3 tiroirs (collections)
-client = MongoClient("mongodb://localhost:27017")
-db = client["films_db"]
-films = db["films"]
-salles = db["salles"]
-seances = db["seances"]
-
-NOM_SERVICE = "FilmsEtSeances"
 
 
 # =====================================================================
@@ -79,23 +92,26 @@ def ajouter_film(film: Film):
         raise HTTPException(status_code=400, detail="Ce film existe deja")
 
     # 1. On range la fiche dans NOTRE MongoDB
-    films.insert_one(film.model_dump())
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        films.insert_one(film.model_dump(), session=session)
 
-    # 2. On previent AvisEtFidelite : creation du replica FilmAvisable
-    publier(
-        evenement="FilmPublie",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="AvisEtFidelite",
-        agregat_modifie="FilmAvisable",
-        id_agregat=film.id_film,
-        operation="creation",
-        donnee_modifiee="FilmAvisable",
-        nouvelle_valeur={
-            "id_film": film.id_film,
-            "titre": film.titre,
-            "statut": film.statut,
-        },
-    )
+        # 2. On previent AvisEtFidelite : creation du replica FilmAvisable
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="FilmPublie",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="AvisEtFidelite",
+            agregat_modifie="FilmAvisable",
+            id_agregat=film.id_film,
+            operation="creation",
+            donnee_modifiee="FilmAvisable",
+            nouvelle_valeur={
+                "id_film": film.id_film,
+                "titre": film.titre,
+                "statut": film.statut,
+            },
+        )
     return film
 
 
@@ -110,32 +126,36 @@ def modifier_film(id_film: str, commande: CommandeModifierFilm):
         raise HTTPException(status_code=400, detail="Aucune modification envoyee")
 
     # 1. On modifie NOTRE agregat Film
-    films.update_one({"id_film": id_film}, {"$set": modifications})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        films.update_one({"id_film": id_film}, {"$set": modifications}, session=session)
 
-    # 2. Si le TITRE a change, les replicas doivent etre mis a jour
-    nouveau_titre = modifications.get("titre")
-    if nouveau_titre and nouveau_titre != ancien_film["titre"]:
-        # Le titre est copie dans 2 services : on previent les deux
-        publier(
-            evenement="FilmRenomme",
-            service_emetteur=NOM_SERVICE,
-            service_recepteur="AvisEtFidelite",
-            agregat_modifie="FilmAvisable",
-            id_agregat=id_film,
-            operation="mise_a_jour",
-            donnee_modifiee="titre",
-            nouvelle_valeur=nouveau_titre,
-        )
-        publier(
-            evenement="FilmRenomme",
-            service_emetteur=NOM_SERVICE,
-            service_recepteur="ClientsEtReservations",
-            agregat_modifie="SeanceReservable",
-            id_agregat=id_film,
-            operation="mise_a_jour",
-            donnee_modifiee="film.titre",
-            nouvelle_valeur=nouveau_titre,
-        )
+        # 2. Si le TITRE a change, les replicas doivent etre mis a jour
+        nouveau_titre = modifications.get("titre")
+        if nouveau_titre and nouveau_titre != ancien_film["titre"]:
+            # Le titre est copie dans 2 services : on previent les deux
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="FilmRenomme",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="AvisEtFidelite",
+                agregat_modifie="FilmAvisable",
+                id_agregat=id_film,
+                operation="mise_a_jour",
+                donnee_modifiee="titre",
+                nouvelle_valeur=nouveau_titre,
+            )
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="FilmRenomme",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="ClientsEtReservations",
+                agregat_modifie="SeanceReservable",
+                id_agregat=id_film,
+                operation="mise_a_jour",
+                donnee_modifiee="film.titre",
+                nouvelle_valeur=nouveau_titre,
+            )
 
     return trouver_film(id_film)
 
@@ -148,19 +168,22 @@ def retirer_film(id_film: str):
         raise HTTPException(status_code=400, detail="Ce film est deja retire")
 
     # 1. On modifie NOTRE agregat : seul le statut change
-    films.update_one({"id_film": id_film}, {"$set": {"statut": "retire"}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        films.update_one({"id_film": id_film}, {"$set": {"statut": "retire"}}, session=session)
 
-    # 2. On previent AvisEtFidelite : mise a jour du replica FilmAvisable
-    publier(
-        evenement="FilmRetire",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="AvisEtFidelite",
-        agregat_modifie="FilmAvisable",
-        id_agregat=id_film,
-        operation="mise_a_jour",
-        donnee_modifiee="statut",
-        nouvelle_valeur="retire",
-    )
+        # 2. On previent AvisEtFidelite : mise a jour du replica FilmAvisable
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="FilmRetire",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="AvisEtFidelite",
+            agregat_modifie="FilmAvisable",
+            id_agregat=id_film,
+            operation="mise_a_jour",
+            donnee_modifiee="statut",
+            nouvelle_valeur="retire",
+        )
     return {"id_film": id_film, "statut": "retire"}
 
 
@@ -256,33 +279,36 @@ def creer_seance(commande: CommandeCreerSeance):
     # 2. On fabrique l'AGREGAT Seance : la commande + le statut ajoute par le service
     seance = commande.model_dump()
     seance["statut"] = "programmee"
-    seances.insert_one(seance)
-    seance.pop("_id")
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        seances.insert_one(seance, session=session)
+        seance.pop("_id")
 
-    # 3. On previent ClientsEtReservations : creation du replica SeanceReservable
-    publier(
-        evenement="SeancePubliee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="ClientsEtReservations",
-        agregat_modifie="SeanceReservable",
-        id_agregat=commande.id_seance,
-        operation="creation",
-        donnee_modifiee="SeanceReservable",
-        nouvelle_valeur={
-            "id_seance": commande.id_seance,
-            "film": {"id_film": film["id_film"], "titre": film["titre"]},
-            "salle": {
-                "id_salle": salle["id_salle"],
-                "nom": salle["nom"],
-                "nombre_places": salle["nombre_places"],
+        # 3. On previent ClientsEtReservations : creation du replica SeanceReservable
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="SeancePubliee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="ClientsEtReservations",
+            agregat_modifie="SeanceReservable",
+            id_agregat=commande.id_seance,
+            operation="creation",
+            donnee_modifiee="SeanceReservable",
+            nouvelle_valeur={
+                "id_seance": commande.id_seance,
+                "film": {"id_film": film["id_film"], "titre": film["titre"]},
+                "salle": {
+                    "id_salle": salle["id_salle"],
+                    "nom": salle["nom"],
+                    "nombre_places": salle["nombre_places"],
+                },
+                "date": commande.date,
+                "heure_debut": commande.heure_debut,
+                "version": commande.version,
+                "format": commande.format,
+                "statut": "programmee",
             },
-            "date": commande.date,
-            "heure_debut": commande.heure_debut,
-            "version": commande.version,
-            "format": commande.format,
-            "statut": "programmee",
-        },
-    )
+        )
     return seance
 
 
@@ -298,20 +324,23 @@ def modifier_seance(id_seance: str, commande: CommandeModifierSeance):
         raise HTTPException(status_code=400, detail="Aucune modification envoyee")
 
     # 1. On modifie NOTRE agregat Seance
-    seances.update_one({"id_seance": id_seance}, {"$set": modifications})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        seances.update_one({"id_seance": id_seance}, {"$set": modifications}, session=session)
 
-    # 2. Un evenement SeanceModifiee par donnee modifiee
-    for champ, valeur in modifications.items():
-        publier(
-            evenement="SeanceModifiee",
-            service_emetteur=NOM_SERVICE,
-            service_recepteur="ClientsEtReservations",
-            agregat_modifie="SeanceReservable",
-            id_agregat=id_seance,
-            operation="mise_a_jour",
-            donnee_modifiee=champ,
-            nouvelle_valeur=valeur,
-        )
+        # 2. Un evenement SeanceModifiee par donnee modifiee
+        for champ, valeur in modifications.items():
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="SeanceModifiee",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="ClientsEtReservations",
+                agregat_modifie="SeanceReservable",
+                id_agregat=id_seance,
+                operation="mise_a_jour",
+                donnee_modifiee=champ,
+                nouvelle_valeur=valeur,
+            )
     return trouver_seance(id_seance)
 
 
@@ -323,20 +352,23 @@ def annuler_seance(id_seance: str, commande: CommandeAnnulerSeance):
         raise HTTPException(status_code=400, detail="Cette seance est deja annulee")
 
     # 1. On modifie NOTRE agregat : seul le statut change
-    seances.update_one({"id_seance": id_seance}, {"$set": {"statut": "annulee"}})
+    # Pattern Outbox : agregat + evenement dans la MEME transaction
+    with transaction(mongo) as session:
+        seances.update_one({"id_seance": id_seance}, {"$set": {"statut": "annulee"}}, session=session)
 
-    # 2. On previent ClientsEtReservations : mise a jour du replica
-    publier(
-        evenement="SeanceAnnulee",
-        service_emetteur=NOM_SERVICE,
-        service_recepteur="ClientsEtReservations",
-        agregat_modifie="SeanceReservable",
-        id_agregat=id_seance,
-        operation="mise_a_jour",
-        donnee_modifiee="statut",
-        nouvelle_valeur="annulee",
-        contexte={"motif": commande.motif},
-    )
+        # 2. On previent ClientsEtReservations : mise a jour du replica
+        ajouter_a_outbox(
+            outbox, session,
+            evenement="SeanceAnnulee",
+            service_emetteur=NOM_SERVICE,
+            service_recepteur="ClientsEtReservations",
+            agregat_modifie="SeanceReservable",
+            id_agregat=id_seance,
+            operation="mise_a_jour",
+            donnee_modifiee="statut",
+            nouvelle_valeur="annulee",
+            contexte={"motif": commande.motif},
+        )
     return {"id_seance": id_seance, "statut": "annulee", "motif": commande.motif}
 
 

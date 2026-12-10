@@ -4,12 +4,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pymongo import MongoClient
 
-from services.commun.evenements import ecouter
+from services.commun.evenements import URL_MONGO, ecouter
 
 from fastapi.middleware.cors import CORSMiddleware
 
 # Le classeur MongoDB de CE service uniquement
-db = MongoClient("mongodb://localhost:27017")["statistiques_db"]
+db = MongoClient(URL_MONGO)["statistiques_db"]
 evaluations = db["evaluations_films"]          # la projection EvaluationFilm
 evenements_traites = db["evenements_traites"]  # pour ne jamais compter 2 fois
 
