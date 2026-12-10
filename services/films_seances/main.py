@@ -4,8 +4,18 @@ from pymongo import MongoClient
 
 from services.commun.evenements import publier
 
+from fastapi.middleware.cors import CORSMiddleware
+
 # Le guichet du service
 app = FastAPI(title="Service FilmsEtSeances")
+
+# CORS : autorise le front (port 5173) a appeler ce service
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Le classeur MongoDB de CE service, avec 3 tiroirs (collections)
 client = MongoClient("mongodb://localhost:27017")

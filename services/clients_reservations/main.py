@@ -1,12 +1,21 @@
 import threading
+
+import hashlib
+import hmac
+import json
+import secrets
+import uuid
+
 from contextlib import asynccontextmanager
 from datetime import date
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query , Header
 from pydantic import BaseModel
 from pymongo import MongoClient
 
-from services.commun.evenements import ecouter, publier
+from services.commun.evenements import ecouter, publier, r
+
+from fastapi.middleware.cors import CORSMiddleware
 
 # Le classeur MongoDB de CE service, avec 4 tiroirs
 db = MongoClient("mongodb://localhost:27017")["reservations_db"]
@@ -15,6 +24,7 @@ tarifs = db["tarifs"]
 reservations = db["reservations"]
 seances_reservables = db["seances_reservables"]   # le replica
 recompenses_utilisables = db["recompenses_utilisables"]   # le replica des recompenses
+comptes = db["comptes"]   # les comptes (mot de passe chiffre)
 
 NOM_SERVICE = "ClientsEtReservations"
 
@@ -74,25 +84,23 @@ def traiter_evenement(evenement):
 async def lifespan(app):
     threading.Thread(target=ecouter, args=(NOM_SERVICE, traiter_evenement),
                      daemon=True).start()
+    creer_comptes_demo()
     yield
 
 
 app = FastAPI(title="Service ClientsEtReservations", lifespan=lifespan)
 
+# CORS : autorise le front (port 5173) a appeler ce service
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # =====================================================================
-# CLIENTS
+# CLIENTS (la creation d'un client se fait par POST /auth/inscription)
 # =====================================================================
-
-# Commande CreerCompteClient
-class CommandeCreerCompteClient(BaseModel):
-    id_client: str
-    prenom: str
-    nom: str
-    email: str
-    date_naissance: str
-    statut_etudiant: bool
-
 
 # Commande ModifierProfilClient : on n'envoie QUE ce qui change
 class CommandeModifierProfilClient(BaseModel):
@@ -109,25 +117,23 @@ def trouver_client(id_client):
     return client
 
 
-@app.post("/clients")
-def creer_compte_client(commande: CommandeCreerCompteClient):
-    if clients.find_one({"id_client": commande.id_client}):
-        raise HTTPException(status_code=400, detail="Ce client existe deja")
-    # Agregat Client = la commande + la date de creation ajoutee par le service
-    client = commande.model_dump()
-    client["date_creation"] = date.today().isoformat()
-    clients.insert_one(client)
-    client.pop("_id")
-    return client
-
-
 @app.post("/clients/{id_client}/modifier")
 def modifier_profil_client(id_client: str, commande: CommandeModifierProfilClient):
     trouver_client(id_client)
     modifications = commande.model_dump(exclude_none=True)
     if not modifications:
         raise HTTPException(status_code=400, detail="Aucune modification envoyee")
+    if "email" in modifications:
+        modifications["email"] = modifications["email"].lower()
+        autre = comptes.find_one({"email": modifications["email"]})
+        if autre and autre["id_client"] != id_client:
+            raise HTTPException(status_code=400, detail="Cet e-mail est deja utilise")
     clients.update_one({"id_client": id_client}, {"$set": modifications})
+
+    # Le compte de connexion garde le meme e-mail, prenom et nom que le client
+    copie = {k: v for k, v in modifications.items() if k in ("email", "prenom", "nom")}
+    if copie:
+        comptes.update_one({"id_client": id_client}, {"$set": copie})
     return trouver_client(id_client)
 
 
@@ -443,3 +449,139 @@ def consulter_recompenses_utilisables(id_client: str):
 @app.get("/reservations")
 def consulter_mes_reservations(id_client: str):
     return list(reservations.find({"id_client": id_client}, {"_id": 0}))
+
+
+
+
+
+
+
+
+# =====================================================================
+# AUTHENTIFICATION (comptes dans MongoDB, sessions dans Redis)
+# =====================================================================
+
+DUREE_SESSION_SECONDES = 2 * 60 * 60          # une session dure 2 heures
+MOT_DE_PASSE_DEMO = "Cinema2026!"             # pour les comptes de demonstration
+
+
+def hacher(mot_de_passe, sel=None):
+    """Chiffre un mot de passe (on ne stocke JAMAIS le mot de passe en clair)."""
+    sel = sel or secrets.token_hex(16)
+    empreinte = hashlib.pbkdf2_hmac("sha256", mot_de_passe.encode(), sel.encode(), 200_000)
+    return sel, empreinte.hex()
+
+
+def mot_de_passe_correct(mot_de_passe, compte):
+    _, empreinte = hacher(mot_de_passe, compte["sel"])
+    return hmac.compare_digest(empreinte, compte["empreinte"])
+
+
+def utilisateur_public(compte):
+    """Ce qu'on renvoie au front : jamais le sel ni l'empreinte."""
+    return {
+        "id_client": compte["id_client"],
+        "email": compte["email"],
+        "role": compte["role"],
+        "prenom": compte["prenom"],
+        "nom": compte["nom"],
+    }
+
+
+def ouvrir_session(compte):
+    """Cree un jeton et le range dans Redis avec une duree de vie (cle-valeur + TTL)."""
+    jeton = secrets.token_urlsafe(32)
+    r.setex("session:" + jeton, DUREE_SESSION_SECONDES,
+            json.dumps(utilisateur_public(compte)))
+    return jeton
+
+
+def creer_compte(email, mot_de_passe, role, id_client, prenom, nom):
+    sel, empreinte = hacher(mot_de_passe)
+    comptes.insert_one({"email": email.lower(), "role": role, "id_client": id_client,
+                        "prenom": prenom, "nom": nom, "sel": sel, "empreinte": empreinte})
+
+
+def creer_comptes_demo():
+    """Au demarrage : un compte admin + un compte pour chaque client qui n'en a pas."""
+    if comptes.find_one({"role": "admin"}) is None:
+        creer_compte("admin@cinebooking.fr", MOT_DE_PASSE_DEMO, "admin", None,
+                     "Admin", "CineBooking")
+    for client in clients.find({}):
+        if comptes.find_one({"id_client": client["id_client"]}) is None:
+            creer_compte(client["email"], MOT_DE_PASSE_DEMO, "client", client["id_client"],
+                         client["prenom"], client["nom"])
+
+
+def utilisateur_connecte(authorization):
+    """Lit le jeton 'Bearer xxx' et renvoie l'utilisateur, ou une erreur 401."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Non connecte")
+    donnees = r.get("session:" + authorization.removeprefix("Bearer "))
+    if donnees is None:
+        raise HTTPException(status_code=401, detail="Session expiree, reconnectez-vous")
+    return json.loads(donnees)
+
+
+# La COMMANDE Inscription
+class CommandeInscription(BaseModel):
+    prenom: str
+    nom: str
+    email: str
+    date_naissance: str
+    statut_etudiant: bool
+    mot_de_passe: str
+
+
+# La COMMANDE Connexion
+class CommandeConnexion(BaseModel):
+    email: str
+    mot_de_passe: str
+
+
+@app.post("/auth/inscription")
+def inscription(commande: CommandeInscription):
+    if len(commande.mot_de_passe) < 8:
+        raise HTTPException(status_code=400,
+                            detail="Le mot de passe doit faire au moins 8 caracteres")
+    if comptes.find_one({"email": commande.email.lower()}):
+        raise HTTPException(status_code=400, detail="Cet e-mail est deja utilise")
+
+    # 1. On cree l'agregat Client (sans le mot de passe)
+    client = {
+        "id_client": "CLI-" + uuid.uuid4().hex[:6].upper(),
+        "prenom": commande.prenom,
+        "nom": commande.nom,
+        "email": commande.email.lower(),
+        "date_naissance": commande.date_naissance,
+        "statut_etudiant": commande.statut_etudiant,
+        "date_creation": date.today().isoformat(),
+    }
+    clients.insert_one(client)
+    client.pop("_id")
+
+    # 2. On cree le compte (mot de passe chiffre) et on ouvre la session
+    creer_compte(client["email"], commande.mot_de_passe, "client", client["id_client"],
+                 client["prenom"], client["nom"])
+    compte = comptes.find_one({"email": client["email"]})
+    return {"client": client, "jeton": ouvrir_session(compte)}
+
+
+@app.post("/auth/connexion")
+def connexion(commande: CommandeConnexion):
+    compte = comptes.find_one({"email": commande.email.lower()})
+    if compte is None or not mot_de_passe_correct(commande.mot_de_passe, compte):
+        raise HTTPException(status_code=401, detail="E-mail ou mot de passe incorrect")
+    return {"utilisateur": utilisateur_public(compte), "jeton": ouvrir_session(compte)}
+
+
+@app.post("/auth/deconnexion")
+def deconnexion(authorization: str | None = Header(default=None)):
+    utilisateur_connecte(authorization)
+    r.delete("session:" + authorization.removeprefix("Bearer "))
+    return {"ok": True}
+
+
+@app.get("/auth/moi")
+def moi(authorization: str | None = Header(default=None)):
+    return utilisateur_connecte(authorization)

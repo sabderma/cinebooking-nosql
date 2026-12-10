@@ -63,7 +63,29 @@
       "prix_total": 18.00,
       "recompense_utilisee": null,
       "statut": "confirmee",
-      "presence_validee": false
+      "presence_validee": false,
+      "motif_annulation": null
+    },
+    "Compte": {
+      "stockage": "MongoDB (reservations_db.comptes)",
+      "email": "alex@example.com",
+      "role": "client",
+      "id_client": "CLI001",
+      "prenom": "Alex",
+      "nom": "Martin",
+      "sel": "3f9a1c...",
+      "empreinte": "b72e04... (mot de passe chiffre avec PBKDF2, jamais en clair)"
+    },
+    "Session": {
+      "stockage": "Redis, cle-valeur avec duree de vie (TTL 2 heures)",
+      "cle": "session:<jeton>",
+      "valeur": {
+        "id_client": "CLI001",
+        "email": "alex@example.com",
+        "role": "client",
+        "prenom": "Alex",
+        "nom": "Martin"
+      }
     }
   }
 }

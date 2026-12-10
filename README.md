@@ -30,9 +30,11 @@ Agrégats :
 - `Tarification` : tarifs applicables à une séance ;
 - `Reservation` : places réservées, prix appliqués et statut de la réservation ;
 - `SeanceReservable` : réplica des informations de séance nécessaires à une réservation ;
-- `RecompenseUtilisable` : réplica des récompenses qu'un client peut appliquer à une réservation.
+- `RecompenseUtilisable` : réplica des récompenses qu'un client peut appliquer à une réservation ;
+- `Compte` : identifiants de connexion (e-mail, rôle, mot de passe chiffré), stocké dans MongoDB ;
+- `Session` : session de connexion, stockée dans Redis (clé-valeur avec durée de vie de 2 heures).
 
-Principales commandes : créer ou modifier un compte, définir les tarifs, créer ou annuler une réservation, valider une présence et appliquer une récompense.
+Principales commandes : s'inscrire, se connecter, se déconnecter, modifier son profil, définir les tarifs, créer ou annuler une réservation, valider une présence et appliquer une récompense.
 
 ### `AvisEtFidelite`
 
@@ -115,6 +117,7 @@ Le projet utilise deux bases NoSQL, chacune avec un rôle précis :
 - **MongoDB** stocke les agrégats. Chaque service possède sa propre base (`films_db`, `reservations_db`, `avis_db`, `statistiques_db`) et n'accède jamais à celle d'un autre service. Les réplicas et la projection `EvaluationFilm` sont aussi stockés dans MongoDB, dans la base du service qui les utilise.
 - **Redis** sert uniquement à la communication entre services :
   - chaque service récepteur possède sa boîte aux lettres, un **Redis Stream** nommé `evenements:<Service>` (par exemple `evenements:ClientsEtReservations`) ;
+  - les **sessions de connexion** sont des clés-valeurs `session:<jeton>` avec une durée de vie de 2 heures (Redis les efface automatiquement) ;
   - chaque service garde dans une **clé-valeur** `position:<Service>` l'identifiant du dernier événement lu (un « marque-page »), pour reprendre là où il s'était arrêté après un redémarrage.
 
 Exemple avec le retrait d'un film :
@@ -197,7 +200,9 @@ Convention : une **commande** modifie des données et utilise **POST** ; une **r
 
 | Type | Nom | Route | Événement publié |
 |---|---|---|---|
-| Commande | CreerCompteClient | `POST /clients` | — |
+| Commande | Inscription | `POST /auth/inscription` | — |
+| Commande | Connexion | `POST /auth/connexion` | — |
+| Commande | Deconnexion | `POST /auth/deconnexion` | — |
 | Commande | ModifierProfilClient | `POST /clients/{id_client}/modifier` | — |
 | Commande | DefinirTarifs | `POST /tarifs` | — |
 | Commande | CreerReservation | `POST /reservations` | — |
@@ -210,6 +215,7 @@ Convention : une **commande** modifie des données et utilise **POST** ; une **r
 | Requête | CalculerPrixReservation | `GET /reservations/calculer-prix?id_client=...&id_seance=...&places=...` | |
 | Requête | ConsulterSeancesReservables | `GET /seances-reservables` | |
 | Requête | ConsulterRecompensesUtilisables | `GET /recompenses-utilisables?id_client=...` | |
+| Requête | ConsulterMoi | `GET /auth/moi` (en-tête `Authorization: Bearer <jeton>`) | |
 
 Événements reçus : `SeancePubliee`, `SeanceModifiee`, `SeanceAnnulee`, `FilmRenomme`, `RecompenseCreee`, `RecompenseDesactivee`.
 
@@ -257,7 +263,8 @@ Ce service de lecture n'a aucune commande.
 
 - Le titre stocké dans `EvaluationFilm` n'est mis à jour qu'au prochain `AvisPublie` (l'événement `FilmRenomme` n'est pas envoyé à `StatistiquesFilms`).
 - Si une réservation avec récompense est annulée, la récompense n'est pas rendue au client.
-- Il n'y a pas d'authentification : l'identifiant du client est envoyé dans les commandes.
+- Les routes métier ne vérifient pas encore le jeton de session : la connexion protège l'interface, mais un appel direct à l'API reste possible.
+- Comptes de démonstration créés au démarrage : `admin@cinebooking.fr` et un compte par client existant, avec le mot de passe `Cinema2026!`.
 
 ## 12. Technologies et principes
 

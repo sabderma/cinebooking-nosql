@@ -92,7 +92,9 @@
       "points_utilises": 100,
       "date_creation": "2026-10-21",
       "date_expiration": "2027-01-19",
-      "statut": "disponible"
+      "statut": "disponible",
+      "id_reservation": null,
+      "motif": null
     }
   }
 }

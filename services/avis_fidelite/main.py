@@ -9,6 +9,8 @@ from pymongo import MongoClient
 
 from services.commun.evenements import ecouter, publier
 
+from fastapi.middleware.cors import CORSMiddleware
+
 # Le classeur MongoDB de CE service uniquement
 db = MongoClient("mongodb://localhost:27017")["avis_db"]
 films_avisables = db["films_avisables"]     # le replica
@@ -140,6 +142,13 @@ async def lifespan(app):
 
 app = FastAPI(title="Service AvisEtFidelite", lifespan=lifespan)
 
+# CORS : autorise le front (port 5173) a appeler ce service
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # =====================================================================
 # AVIS

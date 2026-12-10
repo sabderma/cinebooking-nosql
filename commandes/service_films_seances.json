@@ -66,6 +66,7 @@
       "commande": "ModifierSeance",
       "donnees": {
         "id_seance": "SEA101",
+        "date": "2026-10-21",
         "heure_debut": "20:30"
       }
     },

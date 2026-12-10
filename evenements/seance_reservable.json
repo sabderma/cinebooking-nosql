@@ -51,7 +51,10 @@
       "id_agregat": "SEA101",
       "operation": "mise_a_jour",
       "donnee_modifiee": "statut",
-      "nouvelle_valeur": "annulee"
+      "nouvelle_valeur": "annulee",
+      "contexte": {
+        "motif": "Probleme technique"
+      }
     },
     {
       "evenement": "FilmRenomme",

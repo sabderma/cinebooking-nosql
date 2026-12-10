@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+/* Palette « salle de cinéma » : noir velours, rouge fauteuil, or des projecteurs */
+@theme {
+  --color-salle: #0d0b10;
+  --color-salle-claire: #17141c;
+  --color-salle-bord: #2a2531;
+  --color-velours: #b3122e;
+  --color-velours-fonce: #7f0d21;
+  --color-or: #e8b04b;
+  --color-or-clair: #f3cd80;
+  --color-ecran: #f4efe6;
+  --color-brume: #a39dab;
+  --font-titre: "Bebas Neue", "Impact", sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-salle text-ecran font-sans antialiased;
+  }
+  h1, h2, h3 {
+    @apply font-titre tracking-wide;
+  }
+}
+
+/* Classes réutilisables (déclarées en @utility pour pouvoir se composer avec @apply) */
+@utility carte {
+  @apply rounded-xl border border-salle-bord bg-salle-claire;
+}
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition
+    disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-or;
+}
+@utility btn-or {
+  @apply btn bg-or text-salle hover:bg-or-clair;
+}
+@utility btn-velours {
+  @apply btn bg-velours text-ecran hover:bg-velours-fonce;
+}
+@utility btn-discret {
+  @apply btn border border-salle-bord text-ecran hover:border-or hover:text-or;
+}
+@utility champ {
+  @apply w-full rounded-lg border border-salle-bord bg-salle px-3 py-2 text-sm text-ecran
+    placeholder:text-brume/60 focus:border-or focus:outline-none;
+}
+@utility etiquette {
+  @apply mb-1 block text-xs font-medium uppercase tracking-wider text-brume;
+}
+@utility titre-section {
+  @apply mb-4 text-3xl text-ecran sm:text-4xl;
+}
