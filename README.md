@@ -1,4 +1,4 @@
-# CinéBooking — Projet NoSQL
+# CinéBooking — Projet NoSQL ,
 
 ## 1. Présentation
 
