@@ -95,9 +95,9 @@ export async function getFidelite(id_client) {
   return simuler(() => trouver('comptesFidelite', 'id_client', id_client, 'Compte fidélité introuvable'))
 }
 
-// POST /recompenses (body {id_client, points_a_echanger:100})
-export async function echangerPoints({ id_client, points_a_echanger }) {
-  if (BRANCHE.avis) return appeler('avis', '/recompenses', { methode: 'POST', corps: { id_client, points_a_echanger } })
+// POST /recompenses (body {id_client, points_a_echanger:100, cle_idempotence})
+export async function echangerPoints({ id_client, points_a_echanger, cle_idempotence }) {
+  if (BRANCHE.avis) return appeler('avis', '/recompenses', { methode: 'POST', corps: { id_client, points_a_echanger, cle_idempotence } })
   return simuler(() => {
     const compte = trouver('comptesFidelite', 'id_client', id_client, 'Compte fidélité introuvable')
     if (points_a_echanger !== POINTS_RECOMPENSE) throw erreur(400, `Il faut échanger exactement ${POINTS_RECOMPENSE} points`)

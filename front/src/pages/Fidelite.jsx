@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { echangerPoints, getFidelite, getRecompenses } from '../api/avis'
 import { getFilms } from '../api/films'
 import { useDonnees } from '../hooks/useDonnees'
@@ -16,13 +17,17 @@ export default function Fidelite() {
   const compte = useDonnees(() => Promise.all([getFidelite(idClient), getFilms()]), [idClient])
   const recompenses = useDonnees(() => getRecompenses(idClient), [idClient])
   const action = useAction()
+  // Idempotence : un numéro unique par demande d'échange, réutilisé si la demande repart
+  const cleDemande = useRef(crypto.randomUUID())
 
   const echanger = async () => {
     const recompense = await action.executer(
-      () => echangerPoints({ id_client: idClient, points_a_echanger: POINTS_RECOMPENSE }),
+      () => echangerPoints({ id_client: idClient, points_a_echanger: POINTS_RECOMPENSE, cle_idempotence: cleDemande.current }),
       (r) => `Récompense ${r.id_recompense} créée : ${formatPrix(r.reduction_euros)} de réduction.`,
     )
     if (recompense) {
+      // Demande terminée : nouveau numéro pour le prochain échange
+      cleDemande.current = crypto.randomUUID()
       compte.rechargerApresEvenement()
       recompenses.rechargerApresEvenement()
     }

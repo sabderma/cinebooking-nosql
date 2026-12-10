@@ -116,6 +116,24 @@ with transaction(mongo) as session:
 
 **Démonstration.** `docker compose stop redis`, puis retirer un film : dans Compass, l'événement apparaît dans `films_db.outbox` avec `envoye: false`. `docker compose start redis` : quelques secondes plus tard il passe à `envoye: true` et arrive dans `evenements:AvisEtFidelite`.
 
+## 4 ter. Idempotence
+
+Une opération est **idempotente** si la répéter ne change pas le résultat : reçue une ou plusieurs fois, elle n'est appliquée qu'une seule fois. C'est indispensable avec des événements (le relais de l'outbox peut renvoyer un doublon) et avec un front (double clic, requête renvoyée après une coupure réseau).
+
+**Où elle est appliquée :**
+
+| Endroit | Mécanisme |
+|---|---|
+| Réception des événements (`ecouter()`) | Les `id_evenement` déjà traités sont mémorisés dans Redis (`traites:<Service>`) et ignorés s'ils reviennent. |
+| Commande `EchangerPoints` (`POST /recompenses`) | **Clé d'idempotence** : le front génère un numéro unique par demande (`cle_idempotence`). Le service l'enregistre avec la récompense ; si la même clé revient, il renvoie la récompense déjà créée sans retirer les points une seconde fois. Un **index unique** MongoDB sur `cle_idempotence` bloque aussi deux demandes identiques arrivées au même instant. |
+| Points « film vu » | L'historique du compte est vérifié : une réservation ne rapporte des points qu'une fois. |
+| `StatistiquesFilms` | La collection `evenements_traites` empêche de compter deux fois un avis. |
+| Mise à jour des réplicas | `$set` et `replace_one(..., upsert=True)` sont naturellement idempotents. |
+
+**Pourquoi une clé sur `EchangerPoints` ?** C'est la seule commande où le **service** génère lui-même l'identifiant (`REC-…`) et où une répétition a un effet « financier » (100 points retirés à chaque fois). Les autres commandes de création reçoivent leur identifiant du client (`id_film`, `id_avis`, `id_reservation`…) : un doublon est donc déjà reconnu et refusé.
+
+**Démonstration.** Sur http://localhost:8002/docs, envoyer deux fois `POST /recompenses` avec la même `cle_idempotence` : la même récompense est renvoyée deux fois, un seul document existe dans `avis_db.recompenses` et le compte n'a perdu que 100 points.
+
 ## 5. Projection `StatistiquesFilms`
 
 Le service spécialisé `StatistiquesFilms` construit l'agrégat de lecture `EvaluationFilm` à partir des événements `AvisPublie`, `AvisModifie` et `AvisSupprime` émis par `AvisEtFidelite`.

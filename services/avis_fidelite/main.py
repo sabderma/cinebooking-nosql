@@ -6,6 +6,7 @@ import uuid
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
 
 from services.commun.evenements import (URL_MONGO, ajouter_a_outbox, ecouter,
                                         relayer_outbox, transaction)
@@ -143,6 +144,11 @@ async def lifespan(app):
                      daemon=True).start()
     # Et le relais qui envoie les evenements de l'outbox vers Redis
     threading.Thread(target=relayer_outbox, args=(outbox,), daemon=True).start()
+    # Idempotence : une cle de demande ne peut exister qu'une fois (index unique)
+    try:
+        recompenses.create_index("cle_idempotence", unique=True, sparse=True)
+    except Exception as erreur:
+        print("Index cle_idempotence non cree :", erreur)
     yield
 
 
@@ -314,6 +320,9 @@ def supprimer_avis(id_avis: str, commande: CommandeSupprimerAvis):
 class CommandeEchangerPoints(BaseModel):
     id_client: str
     points_a_echanger: int
+    # Idempotence : numero unique de la demande, genere par le front.
+    # Si la meme demande revient (double clic, coupure reseau), on ne la refait pas.
+    cle_idempotence: str | None = None
 
 
 # La COMMANDE DesactiverRecompense
@@ -321,9 +330,22 @@ class CommandeDesactiverRecompense(BaseModel):
     motif: str
 
 
+def trouver_recompense_par_cle(cle_idempotence):
+    """Idempotence : retrouve la recompense deja creee pour cette demande (ou None)."""
+    if not cle_idempotence:
+        return None
+    return recompenses.find_one({"cle_idempotence": cle_idempotence}, {"_id": 0})
+
+
 # Commande EchangerPoints : 100 points -> une reduction de 5 euros
 @app.post("/recompenses")
 def echanger_points(commande: CommandeEchangerPoints):
+    # Idempotence : cette demande a deja ete traitee -> on renvoie le MEME resultat,
+    # sans creer une 2e recompense ni retirer les points une 2e fois
+    deja_faite = trouver_recompense_par_cle(commande.cle_idempotence)
+    if deja_faite:
+        return deja_faite
+
     if commande.points_a_echanger != SEUIL_RECOMPENSE:
         raise HTTPException(status_code=400,
                             detail=f"Il faut echanger exactement {SEUIL_RECOMPENSE} points")
@@ -343,38 +365,46 @@ def echanger_points(commande: CommandeEchangerPoints):
         "date_expiration": (aujourd_hui + timedelta(days=VALIDITE_RECOMPENSE_JOURS)).isoformat(),
         "statut": "disponible",
     }
-    # Pattern Outbox : agregat + evenement dans la MEME transaction
-    with transaction(mongo) as session:
-        recompenses.insert_one(recompense, session=session)
-        recompense.pop("_id")
+    if commande.cle_idempotence:
+        recompense["cle_idempotence"] = commande.cle_idempotence
 
-        # 2. On retire les points du compte
-        compte["solde_points"] -= SEUIL_RECOMPENSE
-        compte["historique_points"].append({
-            "type": "recompense_echangee",
-            "points": -SEUIL_RECOMPENSE,
-            "id_recompense": recompense["id_recompense"],
-        })
-        ranger_compte(compte, session=session)
+    try:
+        # Pattern Outbox : agregat + evenement dans la MEME transaction
+        with transaction(mongo) as session:
+            recompenses.insert_one(recompense, session=session)
+            recompense.pop("_id")
 
-        # 3. On previent ClientsEtReservations : creation du replica RecompenseUtilisable
-        ajouter_a_outbox(
-            outbox, session,
-            evenement="RecompenseCreee",
-            service_emetteur=NOM_SERVICE,
-            service_recepteur="ClientsEtReservations",
-            agregat_modifie="RecompenseUtilisable",
-            id_agregat=recompense["id_recompense"],
-            operation="creation",
-            donnee_modifiee="RecompenseUtilisable",
-            nouvelle_valeur={
+            # 2. On retire les points du compte
+            compte["solde_points"] -= SEUIL_RECOMPENSE
+            compte["historique_points"].append({
+                "type": "recompense_echangee",
+                "points": -SEUIL_RECOMPENSE,
                 "id_recompense": recompense["id_recompense"],
-                "id_client": recompense["id_client"],
-                "reduction_euros": recompense["reduction_euros"],
-                "date_expiration": recompense["date_expiration"],
-                "statut": "disponible",
-            },
-        )
+            })
+            ranger_compte(compte, session=session)
+
+            # 3. On previent ClientsEtReservations : creation du replica RecompenseUtilisable
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="RecompenseCreee",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="ClientsEtReservations",
+                agregat_modifie="RecompenseUtilisable",
+                id_agregat=recompense["id_recompense"],
+                operation="creation",
+                donnee_modifiee="RecompenseUtilisable",
+                nouvelle_valeur={
+                    "id_recompense": recompense["id_recompense"],
+                    "id_client": recompense["id_client"],
+                    "reduction_euros": recompense["reduction_euros"],
+                    "date_expiration": recompense["date_expiration"],
+                    "statut": "disponible",
+                },
+            )
+    except DuplicateKeyError:
+        # Deux demandes identiques au meme instant : MongoDB a refuse la 2e (index unique).
+        # La transaction est annulee en entier, on renvoie la recompense deja creee.
+        return trouver_recompense_par_cle(commande.cle_idempotence)
     return recompense
 
 
