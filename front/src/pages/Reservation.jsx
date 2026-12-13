@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { getSalles } from '../api/films'
 import {
@@ -63,6 +63,7 @@ function EtapesReservation({ seance }) {
   const [categorie, setCategorie] = useState(null)
   const [prix, setPrix] = useState(null)
   const [idRecompense, setIdRecompense] = useState('')
+  const envoiEnCours = useRef(false)
   const action = useAction()
 
   const plan = useDonnees(
@@ -73,7 +74,9 @@ function EtapesReservation({ seance }) {
   const basculer = (place) =>
     setSelection((s) => (s.includes(place) ? s.filter((p) => p !== place) : s.length < MAX_PLACES ? [...s, place].sort() : s))
 
-  const confirmer = () =>
+  const confirmer = () => {
+    if (envoiEnCours.current) return
+    envoiEnCours.current = true
     action.executer(async () => {
       const reservation = await creerReservation({
         id_reservation: genererId('RES'),
@@ -91,7 +94,10 @@ function EtapesReservation({ seance }) {
         }
       }
       navigate(`/reservation/confirmation/${reservation.id_reservation}`, { state: { avertissement } })
+    }).finally(() => {
+      envoiEnCours.current = false
     })
+  }
 
   // Une place prise entre-temps : on rafraîchit le plan
   useEffect(() => {
