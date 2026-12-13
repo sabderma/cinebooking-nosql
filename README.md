@@ -71,7 +71,7 @@ Les services sont découplés grâce aux événements JSON suivants :
 | `SeanceModifiee` | `FilmsEtSeances` | `ClientsEtReservations` | Met à jour l'heure du réplica. |
 | `SeanceAnnulee` | `FilmsEtSeances` | `ClientsEtReservations` | Passe le statut du réplica à `annulee`. |
 | `FilmPublie` | `FilmsEtSeances` | `AvisEtFidelite` | Crée le réplica `FilmAvisable`. |
-| `FilmRenomme` | `FilmsEtSeances` | `ClientsEtReservations` et `AvisEtFidelite` | Met à jour le titre copié dans `SeanceReservable` et `FilmAvisable`. |
+| `FilmRenomme` | `FilmsEtSeances` | `ClientsEtReservations`, `AvisEtFidelite` et `StatistiquesFilms` | Met à jour le titre copié dans `SeanceReservable`, `FilmAvisable` et `EvaluationFilm`. |
 | `FilmRetire` | `FilmsEtSeances` | `AvisEtFidelite` | Passe le statut du réplica à `retire`. |
 | `PresenceValidee` | `ClientsEtReservations` | `AvisEtFidelite` | Annonce qu'un client a vu un film ; `AvisEtFidelite` calcule lui-même les points. |
 | `RecompenseCreee` | `AvisEtFidelite` | `ClientsEtReservations` | Crée le réplica `RecompenseUtilisable`. |
@@ -292,7 +292,7 @@ Ce service de lecture n'a aucune commande.
 | Requête | ConsulterEvaluationFilm | `GET /films/{id_film}/evaluation` |
 | Requête | ConsulterEvaluations | `GET /evaluations` |
 
-Événements reçus : `AvisPublie`, `AvisModifie`, `AvisSupprime`.
+Événements reçus : `AvisPublie`, `AvisModifie`, `AvisSupprime`, `FilmRenomme`.
 
 ## 10. Règles métier et sécurités
 
@@ -305,7 +305,7 @@ Ce service de lecture n'a aucune commande.
 
 ## 11. Limites connues
 
-- Le titre stocké dans `EvaluationFilm` n'est mis à jour qu'au prochain `AvisPublie` (l'événement `FilmRenomme` n'est pas envoyé à `StatistiquesFilms`).
+
 - Si une réservation avec récompense est annulée, la récompense n'est pas rendue au client.
 - Les routes métier ne vérifient pas encore le jeton de session : la connexion protège l'interface, mais un appel direct à l'API reste possible.
 - Comptes de démonstration créés au démarrage : `admin@cinebooking.fr` et un compte par client existant, avec le mot de passe `Cinema2026!`.

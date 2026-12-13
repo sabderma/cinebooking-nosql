@@ -156,6 +156,18 @@ def modifier_film(id_film: str, commande: CommandeModifierFilm):
                 donnee_modifiee="film.titre",
                 nouvelle_valeur=nouveau_titre,
             )
+            # On previent egalement le service des statistiques
+            ajouter_a_outbox(
+                outbox, session,
+                evenement="FilmRenomme",
+                service_emetteur=NOM_SERVICE,
+                service_recepteur="StatistiquesFilms",
+                agregat_modifie="EvaluationFilm",
+                id_agregat=id_film,
+                operation="mise_a_jour",
+                donnee_modifiee="titre",
+                nouvelle_valeur=nouveau_titre,
+            )
 
     return trouver_film(id_film)
 
