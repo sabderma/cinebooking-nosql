@@ -51,6 +51,12 @@ def traiter_evenement(evenement):
         ancienne_note = evenement["ancienne_valeur"]["note"]
         evaluations.update_one({"id_film": id_film},
                                {"$inc": {"somme_notes": -ancienne_note, "nombre_avis": -1}})
+    elif nom == "FilmRenomme":
+        nouveau_titre = evenement["nouvelle_valeur"]
+        evaluations.update_one(
+            {"id_film": id_film},
+            {"$set": {"titre": nouveau_titre}}
+        )
 
     else:
         return

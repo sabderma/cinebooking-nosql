@@ -51,6 +51,18 @@
         "note": 4
       },
       "nouvelle_valeur": null
+    },
+    {
+      "evenement": "FilmRenomme",
+      "id_evenement": "EVT-STAT-004",
+      "date_emission": "2026-10-24T09:00:00Z",
+      "service_emetteur": "FilmsEtSeances",
+      "service_recepteur": "StatistiquesFilms",
+      "agregat_modifie": "EvaluationFilm",
+      "id_agregat": "FILM001",
+      "operation": "mise_a_jour",
+      "donnee_modifiee": "titre",
+      "nouvelle_valeur": "Nouveau titre du film"
     }
   ]
 }
