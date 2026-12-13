@@ -308,6 +308,17 @@ def creer_reservation(commande: CommandeCreerReservation):
     if reservations.find_one({"id_reservation": commande.id_reservation}):
         raise HTTPException(status_code=400, detail="Cette reservation existe deja")
 
+    if reservations.find_one({
+        "id_client": commande.id_client,
+        "id_seance": commande.id_seance,
+        "statut": "confirmee"
+    }):
+        raise HTTPException(
+            status_code=400,
+            detail="Vous avez deja une reservation pour cette seance"
+        )
+
+
     # 1. Le service VERIFIE et CALCULE ce que le client n'a pas donne
     prix = calculer_prix(commande.id_client, commande.id_seance,
                          commande.places, commande.categorie_tarif)
